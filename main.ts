@@ -26,13 +26,30 @@ function dimensions(): [number, number] {
     return [bytes.readUInt32BE(16), bytes.readUInt32BE(20)]; // IHDR width/height
   }
   let i = 2; // JPEG: walk the segments to a Start Of Frame marker
-  while (i + 9 < bytes.length) {
+  while (i + 1 < bytes.length) {
     if (bytes[i] !== 0xff) break;
-    const marker = bytes[i + 1];
+    // A marker may be padded with extra 0xff fill bytes; the marker itself
+    // is the first non-0xff byte after the run.
+    let j = i + 1;
+    while (j < bytes.length && bytes[j] === 0xff) j++;
+    if (j >= bytes.length) break;
+    const marker = bytes[j];
     if (marker >= 0xc0 && marker <= 0xc3) {
-      return [bytes.readUInt16BE(i + 7), bytes.readUInt16BE(i + 5)];
+      // SOF segment: length(2) precision(1) height(2) width(2).
+      if (j + 7 >= bytes.length) break;
+      return [bytes.readUInt16BE(j + 6), bytes.readUInt16BE(j + 4)];
     }
-    i += 2 + bytes.readUInt16BE(i + 2);
+    // TEM and the restart markers are standalone: no length field follows
+    // them, so there is no segment to skip over.
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      i = j + 1;
+      continue;
+    }
+    // The entropy-coded scan starts at SOS and no frame header can follow
+    // it; a file that reaches SOS or EOI first has no readable frame size.
+    if (marker === 0xda || marker === 0xd9) break;
+    if (j + 2 >= bytes.length) break;
+    i = j + 1 + bytes.readUInt16BE(j + 1); // length counts its own 2 bytes
   }
   throw new Error('could not read the JPEG frame size');
 }
@@ -41,13 +58,56 @@ if (w > 1024 || h > 1024) {
   throw new Error(`entry.png is ${w}x${h}, over the 1024x1024 gate limit`);
 }
 
+// CRC-32 over a chunk's type and data, as PNG stores it. Table-driven, so
+// the check needs nothing beyond the standard library.
+const crcTable = new Int32Array(256);
+for (let n = 0; n < 256; n++) {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  crcTable[n] = c;
+}
+function crc32(start: number, end: number): number {
+  let c = 0xffffffff;
+  for (let i = start; i < end; i++) c = crcTable[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
 // The gate takes only a whole image: a PNG must end at its IEND chunk and a
 // JPEG at its end-of-image marker, with nothing truncated in between.
 function checkComplete(): void {
   if (isPng) {
-    const iend = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
-    if (!bytes.subarray(bytes.length - 12).equals(iend)) {
-      throw new Error('entry.png is a truncated PNG: no IEND chunk at the end');
+    const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    if (!signature.every((b, i) => bytes[i] === b)) {
+      throw new Error('entry.png does not carry the PNG signature');
+    }
+    // Walk every chunk: the gate reads a PNG chunk by chunk with its
+    // checksums, so ending at IEND is not enough — each chunk must fit in
+    // the file and carry a CRC-32 that matches its type and data, IHDR
+    // must open the walk and IEND must close it exactly at the file's end.
+    let off = 8; // the signature precedes the first chunk
+    let first = true;
+    for (;;) {
+      if (off + 12 > bytes.length) {
+        throw new Error('entry.png is a truncated PNG: a chunk header overruns the file');
+      }
+      const len = bytes.readUInt32BE(off);
+      const type = bytes.toString('ascii', off + 4, off + 8);
+      const end = off + 8 + len + 4; // header + data + CRC
+      if (end > bytes.length) {
+        throw new Error(`entry.png is a truncated PNG: the ${type} chunk overruns the file`);
+      }
+      if (crc32(off + 4, off + 8 + len) !== bytes.readUInt32BE(off + 8 + len)) {
+        throw new Error(`entry.png is a corrupt PNG: bad CRC on the ${type} chunk`);
+      }
+      if (first && type !== 'IHDR') {
+        throw new Error('entry.png is not a well-formed PNG: the first chunk is not IHDR');
+      }
+      first = false;
+      off = end;
+      if (type === 'IEND') break;
+    }
+    if (off !== bytes.length) {
+      throw new Error('entry.png has trailing bytes after IEND');
     }
     return;
   }
